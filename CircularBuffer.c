@@ -10,21 +10,52 @@
 #include <string.h>
 
 struct s_circularBuffer{
-    
-    size_t size; //capacity bytes size
-    size_t dataSize; //occupied data size
-    size_t tailOffset; //head offset, the oldest byte position offset
-    size_t headOffset; //tail offset, the lastest byte position offset
-    void *buffer;
+
+    size_t size;        // capacity bytes size
+    size_t dataSize;    // occupied data size
+    size_t headOffset;  // oldest byte position offset in [0, size), 0 when empty
+    size_t writeOffset; // next write position offset in [0, size), 0 when empty
+    unsigned char buffer[];
 
 };
+
+static inline void cb_copy_small(unsigned char *dst, const unsigned char *src, size_t n)
+{
+    if(n >= 32)
+    {
+        memcpy(dst, src, 32);
+        memcpy(dst + n - 32, src + n - 32, 32);
+    }
+    else if(n >= 16)
+    {
+        memcpy(dst, src, 16);
+        memcpy(dst + n - 16, src + n - 16, 16);
+    }
+    else if(n >= 8)
+    {
+        memcpy(dst, src, 8);
+        memcpy(dst + n - 8, src + n - 8, 8);
+    }
+    else if(n >= 4)
+    {
+        memcpy(dst, src, 4);
+        memcpy(dst + n - 4, src + n - 4, 4);
+    }
+    else if(n >= 2)
+    {
+        memcpy(dst, src, 2);
+        dst[n - 1] = src[n - 1];
+    }
+    else if(n == 1)
+    {
+        dst[0] = src[0];
+    }
+}
 
 extern CircularBuffer CircularBufferCreate(size_t size)
 {
     size_t totalSize = sizeof(struct s_circularBuffer) + size;
-    void *p = malloc(totalSize);
-    CircularBuffer buffer = (CircularBuffer)p;
-    buffer->buffer = p + sizeof(struct s_circularBuffer);
+    CircularBuffer buffer = (CircularBuffer)malloc(totalSize);
     buffer->size = size;
     CircularBufferReset(buffer);
     return buffer;
@@ -34,20 +65,18 @@ void CircularBufferFree(CircularBuffer cBuf)
 {
     CircularBufferReset(cBuf);
     cBuf->size = 0;
-    cBuf->dataSize = 0;
-    cBuf->buffer = NULL;
     free(cBuf);
 }
 
 void CircularBufferReset(CircularBuffer cBuf)
 {
-    cBuf->headOffset = -1;
-    cBuf->tailOffset = -1;
+    cBuf->headOffset = 0;
+    cBuf->writeOffset = 0;
     cBuf->dataSize = 0;
 }
 
-size_t CircularBufferGetCapacity(CircularBuffer cBuf) {
-    
+size_t CircularBufferGetCapacity(CircularBuffer cBuf)
+{
     return cBuf->size;
 }
 
@@ -61,189 +90,148 @@ size_t CircularBufferGetDataSize(CircularBuffer cBuf)
     return cBuf->dataSize;
 }
 
-void CircularBufferPush(CircularBuffer cBuf,void *src, size_t length)
+void CircularBufferPush(CircularBuffer cBuf, void *src, size_t length)
 {
-    if(length == 0)
+    size_t size = cBuf->size;
+    if(length == 0 || size == 0)
         return;
 
+    const unsigned char *pSrc = (const unsigned char *)src;
     size_t writableLen = length;
-    void *pSrc = src;
-    
-    if(writableLen > cBuf->size)//in case of size overflow
+
+    if(writableLen > size)//in case of size overflow
     {
-        size_t overFlowLen = writableLen - cBuf->size;
-        writableLen = cBuf->size;
-        pSrc = src + overFlowLen;
+        pSrc += writableLen - size;
+        writableLen = size;
     }
-    
-    
-    bool resetHead = false;
-    //in case the circle buffer won't be full after adding the data
-    if(cBuf->tailOffset+writableLen < cBuf->size)
+
+    size_t dataSize = cBuf->dataSize;
+    size_t writePos = cBuf->writeOffset;
+    size_t first = size - writePos;
+    size_t nextWrite = (writableLen < first) ? (writePos + writableLen) : (writableLen - first);
+    cBuf->writeOffset = nextWrite;
+
+    if(writableLen > size - dataSize)
     {
-        memcpy(&cBuf->buffer[cBuf->tailOffset + 1], pSrc, writableLen);
-        
-        if((cBuf->tailOffset < cBuf->headOffset) && (cBuf->tailOffset+writableLen >= cBuf->headOffset) )
-            resetHead = true;
-        
-        cBuf->tailOffset += writableLen;
-    }
-    else//in case the circle buffer will be overflow after adding the data
-    {
-        size_t remainSize = cBuf->size - cBuf->tailOffset - 1; //the remain size
-        memcpy(&cBuf->buffer[cBuf->tailOffset+1], pSrc, remainSize);
-        
-        size_t coverSize = writableLen - remainSize; //size of data to be covered from the beginning
-        memcpy(cBuf->buffer, pSrc+remainSize, coverSize);
-        
-        if(cBuf->tailOffset < cBuf->headOffset)
-            resetHead = true;
-        else
-        {
-            if(coverSize>cBuf->headOffset)
-                resetHead = true;
-        }
-        
-        cBuf->tailOffset = coverSize - 1;
-    }
-    
-    if(cBuf->headOffset == -1)
-        cBuf->headOffset = 0;
-    
-    if(resetHead)
-    {
-        if(cBuf->tailOffset+1 < cBuf->size)
-            cBuf->headOffset = cBuf->tailOffset + 1;
-        else
-            cBuf->headOffset = 0;
-        
-        cBuf->dataSize = cBuf->size;
+        cBuf->headOffset = nextWrite;
+        cBuf->dataSize = size;
     }
     else
     {
-        if(cBuf->tailOffset >= cBuf->headOffset)
-            cBuf->dataSize = cBuf->tailOffset - cBuf->headOffset + 1;
+        cBuf->dataSize = dataSize + writableLen;
+    }
+
+    if(writableLen <= first)
+    {
+        if(writableLen <= 64)
+            cb_copy_small(cBuf->buffer + writePos, pSrc, writableLen);
         else
-            cBuf->dataSize = cBuf->size - (cBuf->headOffset - cBuf->tailOffset - 1);
+            memcpy(cBuf->buffer + writePos, pSrc, writableLen);
+    }
+    else
+    {
+        memcpy(cBuf->buffer + writePos, pSrc, first);
+        memcpy(cBuf->buffer, pSrc + first, writableLen - first);
     }
 }
 
-size_t inter_circularBuffer_read(CircularBuffer cBuf, size_t length, void *dataOut, bool resetHead)
+static inline size_t inter_circularBuffer_read(CircularBuffer cBuf, size_t length, void *dataOut, bool resetHead)
 {
-    if(cBuf->dataSize == 0 || length == 0)
+    size_t dataSize = cBuf->dataSize;
+    if(dataSize == 0 || length == 0)
         return 0;
-    
-    size_t rdLen = length;
-    
-    if(cBuf->dataSize < rdLen)
-        rdLen = cBuf->dataSize;
-    
-    
-    if(cBuf->headOffset <= cBuf->tailOffset)
+
+    size_t rdLen = (length < dataSize) ? length : dataSize;
+    size_t size = cBuf->size;
+    size_t head = cBuf->headOffset;
+    size_t first = size - head;
+
+    if(resetHead)
     {
-        if(dataOut)
-            memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], rdLen);
-        
-        if(resetHead)
+        size_t rem = dataSize - rdLen;
+        cBuf->dataSize = rem;
+        if(rem == 0)
         {
-            cBuf->headOffset += rdLen;
-            if(cBuf->headOffset > cBuf->tailOffset)
-            {
-                cBuf->headOffset = -1;
-                cBuf->tailOffset = -1;
-            }
-        }
-    }
-    else
-    {
-        if(cBuf->headOffset+rdLen <= cBuf->size)
-        {
-            if(dataOut)
-                memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], rdLen);
-            
-            if(resetHead)
-            {
-                cBuf->headOffset += rdLen;
-                if(cBuf->headOffset == cBuf->size)
-                    cBuf->headOffset = 0;
-            }
+            cBuf->headOffset = 0;
+            cBuf->writeOffset = 0;
         }
         else
         {
-            size_t frg1Len = cBuf->size - cBuf->headOffset;
-            if(dataOut)
-                memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], frg1Len);
-            
-            size_t frg2len = rdLen - frg1Len;
-            if(dataOut)
-                memcpy(dataOut+frg1Len, cBuf->buffer, frg2len);
-            
-            if(resetHead)
-            {
-                cBuf->headOffset = frg2len;
-                if(cBuf->headOffset > cBuf->tailOffset)
-                {
-                    cBuf->headOffset = -1;
-                    cBuf->tailOffset = -1;
-                }
-            }
+            cBuf->headOffset = (rdLen < first) ? (head + rdLen) : (rdLen - first);
         }
     }
-    
-    if(resetHead)
-        cBuf->dataSize -= rdLen;
-    
+
+    if(dataOut)
+    {
+        unsigned char *dst = (unsigned char *)dataOut;
+        if(rdLen <= first)
+        {
+            if(rdLen <= 64)
+                cb_copy_small(dst, cBuf->buffer + head, rdLen);
+            else
+                memcpy(dst, cBuf->buffer + head, rdLen);
+        }
+        else
+        {
+            memcpy(dst, cBuf->buffer + head, first);
+            memcpy(dst + first, cBuf->buffer, rdLen - first);
+        }
+    }
+
     return rdLen;
 }
 
 
 size_t CircularBufferPop(CircularBuffer cBuf, size_t length, void *dataOut)
 {
-    return inter_circularBuffer_read(cBuf,length,dataOut,true);
+    return inter_circularBuffer_read(cBuf, length, dataOut, true);
 }
 
 size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)
 {
-    return inter_circularBuffer_read(cBuf,length,dataOut,false);
+    return inter_circularBuffer_read(cBuf, length, dataOut, false);
 }
 
 
 //print circular buffer's content into str,
 void CircularBufferPrint(CircularBuffer cBuf, bool hex)
 {
-    char *b = cBuf->buffer;
+    char *b = (char *)cBuf->buffer;
     size_t cSize = CircularBufferGetSize(cBuf);
+    size_t dataSize = CircularBufferGetDataSize(cBuf);
+    size_t head = cBuf->headOffset;
     char *str = malloc(2*cSize+1);
-    
+
     char c;
-    
+
     for(size_t i=0; i<cSize; i++)
     {
-        if(CircularBufferGetDataSize(cBuf) == 0)
+        if(dataSize == 0)
         {
             c = '_';
         }
-        else if (cBuf->tailOffset < cBuf->headOffset)
+        else if(head + dataSize <= cSize)
         {
-            if(i>cBuf->tailOffset && i<cBuf->headOffset)
-                c = '_';
+            if(i >= head && i < head + dataSize)
+                c = b[i];
             else
-              c = b[i];
+                c = '_';
         }
         else
         {
-            if(i>cBuf->tailOffset || i<cBuf->headOffset)
-                c = '_';
-            else
+            size_t end = head + dataSize - cSize;
+            if(i >= head || i < end)
                 c = b[i];
+            else
+                c = '_';
         }
         if(hex)
             sprintf(str+i*2, "%02X|",c);
         else
             sprintf(str+i*2, "%c|",c);
     }
-    
+
     printf("CircularBuffer: %s <size %zu dataSize:%zu>\n",str,CircularBufferGetSize(cBuf),CircularBufferGetDataSize(cBuf));
-    
+
     free(str);
 }
